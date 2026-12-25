@@ -1,5 +1,11 @@
 # Sizuka — AI Talent Scouting Agent
 
+## Agent skill — free on Agensi
+
+Sizuka is also available as a standalone agent skill for evidence-backed technical candidate sourcing, ranking, outreach drafts and reply-interest tracking. No Sizuka server is required; optional paid sourcing tools require approval. CSV/JSON export requires a supported Python host.
+
+**[Get Sizuka Technical Talent Scout on Agensi](https://agensi.io/skills/sizuka-technical-talent-scout)**
+
 ## Demo
 
 🎥 Demo Video:
