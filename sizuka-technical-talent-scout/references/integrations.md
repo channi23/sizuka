@@ -3,16 +3,20 @@
 | Mode | What it requires | What goes out |
 |---|---|---|
 | Supplied profiles and replies | Host conversation plus optional file access and Python 3.10+ | No skill-initiated network requests |
-| Direct GitHub | Network to `api.github.com`, optional `SIZUKA_GITHUB_TOKEN` injected by the host | Short skill phrases and public usernames. The token goes only to GitHub. |
+| Direct GitHub | Anonymous network access to `api.github.com` | Short skill phrases and public usernames |
 | Direct Hacker News | Network to `hn.algolia.com` | Short skill phrases and recent official thread IDs |
 | Optional Agensi sourcing | Agensi MCP with the listed tools and explicit price approval | Minimal skill search terms, public profile handles or thread IDs |
 | Optional Gmail | Buyer-authorized host connector with a known thread and recruiter permission | Reads only selected threads and writes a draft only when requested |
 
-Direct requests use fixed endpoints, refuse redirects, and apply time, response-size, and request-count limits. A failed source is reported as partial or unavailable. Respect rate limits, narrow queries when needed, and use supplied evidence when network access is unavailable. Do not read project credentials, ask for tokens in chat, or attach secrets to exports. The skill does not require any provider API key for its baseline.
+The standalone sourcing helper uses anonymous HTTPS GET requests to fixed provider endpoints. It refuses redirects, skips system and environment proxy settings, and caps response size, request counts and time. It accepts one to three short public skill phrases explicitly passed on the command line. Send only public, role-related search terms. Keep full job descriptions, contact details, candidate files, replies, and credentials out of its arguments. The helper prints a candidate and coverage bundle to standard output. The standalone scorer reads the saved bundle offline.
+
+GitHub documents a general anonymous limit of 60 requests per originating IP per hour and a separate search limit of 10 per minute. Shared IPs can exhaust these limits sooner. A GitHub candidate can take up to two enrichment requests after search. Hacker News uses at most five calls in a run and scans at most two recent verified hiring threads. Both sources stop or report partial coverage when limits or deadlines intervene. Reduce the result limit and wait for provider quotas to recover, or continue with supplied evidence. Hosts requiring an outbound proxy can use an authorized host connector or the supplied-evidence route.
+
+If a host offers a buyer-authorized GitHub connector for public search and profile reads, it can supply evidence using its own credentials. Normalize the returned evidence before scoring. Callable operations vary by host and this connector route has not been exercised end to end.
 
 ## Optional Agensi sourcing
 
-The default runtime budget is $0. Request optional Agensi tools only when the user explicitly wants that route. Discover the listed tools through `skill_tools` and verify the request schema using the catalog when necessary:
+The skill is free on Agensi. The default runtime budget is $0. Optional Agensi sourcing can incur per-use charges. Request optional Agensi tools only when the user explicitly wants that route. Discover the listed tools through `skill_tools` and verify the request schema using the catalog when necessary:
 
 - `crawl4ai.github.search.general` uses `body.type = "users"`, a short GitHub query and a bounded `limit`. The listing describes a search result, which may need independently verified profile or repo evidence. A username or search position alone is insufficient.
 - `crawl4ai.hackernews.search.stories` takes a story search query such as “Who wants to be hired”, `tags = "story"`, and a bounded limit. Verify the real thread author, title, and date.

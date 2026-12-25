@@ -1,14 +1,14 @@
 """Small, bounded, read-only clients for GitHub REST and HN Algolia."""
 
+import argparse
 import html
 import json
-import os
 import re
 import time
 from html.parser import HTMLParser
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 GITHUB = "https://api.github.com"
 ALGOLIA = "https://hn.algolia.com/api/v1"
@@ -21,7 +21,7 @@ CONTROL = re.compile(r"[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]")
 
 
 class NoRedirects(HTTPRedirectHandler):
-    """Prevent requests or bearer tokens from following redirects."""
+    """Keep requests on the declared endpoint."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -33,26 +33,23 @@ class DataError(Exception):
 
 def fetch(base, path, params=None):
     """Fetch fixed provider endpoints only, returning parsed JSON."""
-    if base not in {GITHUB, ALGOLIA} or not re.fullmatch(
-        r"/(?:search/users|users/[\w-]+(?:/repos)?|search(?:_by_date)?)", path, re.ASCII
-    ):
+    routes = {GITHUB: r"/(?:search/users|users/[\w-]+(?:/repos)?)",
+              ALGOLIA: r"/search(?:_by_date)?"}
+    if base not in routes or not re.fullmatch(routes[base], path, re.ASCII):
         raise DataError("unexpected_endpoint")
     target = base + path + ("?" + urlencode(params) if params else "")
-    headers = {"Accept": "application/json", "User-Agent": "Sizuka-Talent-Scout/1.0"}
+    headers = {"Accept": "application/json", "User-Agent": "Sizuka-Talent-Scout/1.0.1"}
     if base == GITHUB:
         headers["X-GitHub-Api-Version"] = "2022-11-28"
-        token = os.environ.get("SIZUKA_GITHUB_TOKEN", "")
-        if token:
-            if not re.fullmatch(r"[A-Za-z0-9_]{1,300}", token):
-                raise DataError("invalid_token_format")
-            headers["Authorization"] = "Bearer " + token
     try:
-        with build_opener(NoRedirects()).open(Request(target, headers=headers), timeout=5) as response:
+        opener = build_opener(ProxyHandler({}), NoRedirects())
+        with opener.open(Request(target, headers=headers, method="GET"), timeout=5) as response:
             payload = response.read(MAX_RESPONSE + 1)
         if len(payload) > MAX_RESPONSE:
             raise DataError("oversized_response")
         return json.loads(payload)
     except HTTPError as error:
+        error.close()
         if error.code in {403, 429}:
             raise DataError("access_or_rate_limit") from None
         raise DataError(f"http_{error.code}") from None
@@ -79,8 +76,7 @@ def clean(value, limit):
     return EMAIL.sub("[email omitted]", value)[:limit].strip()
 
 
-def search_terms(job):
-    terms = job["required_skills"] + job["role_signals"]
+def search_terms(terms):
     result = []
     for term in terms:
         term = " ".join(re.findall(r"[\w.+#-]+", term, re.ASCII))[:65].strip()
@@ -102,10 +98,10 @@ def evidence(excerpt, url):
     return {"excerpt": excerpt, "url": url}
 
 
-def github_search(request, job, limit):
+def github_search(request, terms, limit):
     candidates = []
     logins = {}
-    for term in search_terms(job):
+    for term in terms:
         search = request(GITHUB, "/search/users", {"q": f'"{term}" in:bio type:user', "per_page": limit})
         if search is None:
             break
@@ -147,7 +143,7 @@ def github_search(request, job, limit):
     return candidates
 
 
-def hn_search(request, job, limit):
+def hn_search(request, terms, limit):
     since = int(time.time()) - MAX_THREAD_AGE_DAYS * 86400
     stories = request(ALGOLIA, "/search_by_date", {"query": "Who wants to be hired",
                       "tags": "story,author_whoishiring", "numericFilters": f"created_at_i>={since}",
@@ -166,7 +162,7 @@ def hn_search(request, job, limit):
         return []
     candidates = {}
     for thread_id in thread_ids[:2]:
-        for term in search_terms(job)[:2]:
+        for term in terms[:2]:
             page = request(ALGOLIA, "/search", {"query": term, "tags": f"comment,story_{thread_id}",
                            "numericFilters": f"created_at_i>={since}", "hitsPerPage": min(limit * 2, 50)})
             if page is None:
@@ -221,20 +217,42 @@ class SourceRequests:
         except DataError as error:
             issue = str(error)
             self.issues.add(issue)
-            self.blocked = issue in {"access_or_rate_limit", "http_401", "invalid_token_format"}
+            self.blocked = issue in {"access_or_rate_limit", "http_401"}
             return None
 
 
-def collect(source, job, limit, transport=fetch):
+def collect(source, terms, limit, transport=fetch):
     requests = SourceRequests(transport, budget=3 + 2 * limit if source == "github" else 5)
     # Keep source claims and coverage visible even if a provider is unavailable.
-    if not search_terms(job):
+    terms = search_terms(terms)
+    if not terms:
         return [], {"status": "unavailable", "records": 0, "requests": 0, "issues": ["no_search_terms"]}
     if source == "github":
-        candidates = github_search(requests, job, limit)
+        candidates = github_search(requests, terms, limit)
     elif source == "hackernews":
-        candidates = hn_search(requests, job, limit)
+        candidates = hn_search(requests, terms, limit)
     else:
         raise ValueError("Unsupported source")
     return candidates, {"status": ("partial" if candidates else "unavailable") if requests.issues else "ok",
                         "records": len(candidates), "requests": requests.calls, "issues": sorted(requests.issues)}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Collect anonymous public candidate evidence as JSON.")
+    parser.add_argument("--source", choices=("github", "hackernews"), action="append", required=True)
+    parser.add_argument("--term", action="append", required=True, help="short public skill phrase, up to three")
+    parser.add_argument("--limit", type=int, choices=range(1, 26), default=10, metavar="1..25")
+    args = parser.parse_args(argv)
+    if (len(args.term) > 3 or any(not re.fullmatch(r"[\w .+#-]{1,65}", term, re.ASCII)
+                                     for term in args.term) or not search_terms(args.term)):
+        parser.error("Supply one to three short public skill phrases without URLs, identifiers, or query qualifiers.")
+    candidates, coverage = [], {}
+    for source in dict.fromkeys(args.source):
+        records, coverage[source] = collect(source, args.term, args.limit)
+        candidates.extend(records)
+    print(json.dumps({"schema_version": 1, "candidates": candidates, "coverage": coverage},
+                     ensure_ascii=False, allow_nan=False))
+
+
+if __name__ == "__main__":
+    main()

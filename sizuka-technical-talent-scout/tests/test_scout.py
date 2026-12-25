@@ -222,8 +222,7 @@ class WorkflowTests(unittest.TestCase):
 
 
 class SourceTests(unittest.TestCase):
-    def setUp(self):
-        self.job = scout.normalize_job(example("job"))
+    terms = ["Python", "PostgreSQL", "queue recovery"]
 
     def test_github_enriches_from_owned_public_repos_filters_forks_and_omits_email(self):
         calls = []
@@ -240,7 +239,7 @@ class SourceTests(unittest.TestCase):
                 ]
             return {"login": "Example", "name": "Example", "bio": "PostgreSQL | private@example.invalid",
                     "email": "private@example.invalid"}
-        rows, coverage = sources.collect("github", self.job, 1, request)
+        rows, coverage = sources.collect("github", self.terms, 1, request)
         candidate = scout.normalize_candidate(rows[0])
         self.assertEqual(coverage["status"], "ok")
         self.assertEqual(coverage["requests"], 3)
@@ -255,7 +254,7 @@ class SourceTests(unittest.TestCase):
             if path == "/users/example":
                 return {"login": "example", "bio": "Python"}
             raise sources.DataError("access_or_rate_limit")
-        rows, coverage = sources.collect("github", self.job, 2, request)
+        rows, coverage = sources.collect("github", self.terms, 2, request)
         self.assertEqual(len(rows), 1)
         self.assertEqual(coverage["status"], "partial")
         self.assertEqual(coverage["requests"], 3)
@@ -278,7 +277,7 @@ class SourceTests(unittest.TestCase):
                 {"author": "wrongthread", "objectID": "400", "story_id": 222, "parent_id": 222,
                  "comment_text": "Python"},
             ]}
-        rows, coverage = sources.collect("hackernews", self.job, 10, request)
+        rows, coverage = sources.collect("hackernews", self.terms, 10, request)
         self.assertEqual([row["candidate_id"] for row in rows], ["hackernews:candidate"])
         self.assertTrue(all(params["tags"] == "comment,story_111" for params in params_seen[1:]))
         self.assertTrue(all("numericFilters" in params for params in params_seen))
@@ -290,7 +289,7 @@ class SourceTests(unittest.TestCase):
 
     def test_malformed_provider_payload_reports_coverage(self):
         for source in ["github", "hackernews"]:
-            rows, coverage = sources.collect(source, self.job, 2, lambda *_: ["not an object"])
+            rows, coverage = sources.collect(source, self.terms, 2, lambda *_: ["not an object"])
             self.assertEqual(rows, [])
             self.assertIn("unexpected_response_shape", coverage["issues"])
 
@@ -307,24 +306,81 @@ class SourceTests(unittest.TestCase):
         handler = sources.NoRedirects()
         self.assertIsNone(handler.redirect_request(None, None, 302, "", {}, "https://external.invalid"))
 
-    def test_token_scope_and_sanitized_transport_error(self):
-        with patch.dict(os.environ, {"SIZUKA_GITHUB_TOKEN": "synthetic_token"}):
+    def test_transport_is_anonymous_even_with_ambient_credentials(self):
+        with patch.dict(os.environ, {"SIZUKA_GITHUB_TOKEN": "synthetic_token",
+                                      "HTTPS_PROXY": "https://proxy.invalid"}):
             with patch.object(sources, "build_opener") as opener:
                 opener.return_value.open.side_effect = HTTPError(
                     "https://example.invalid/synthetic_token", 429, "synthetic_token", {}, None)
-                with self.assertRaisesRegex(sources.DataError, "^access_or_rate_limit$"):
-                    sources.fetch(sources.GITHUB, "/search/users")
-                github = opener.return_value.open.call_args.args[0]
-                self.assertEqual(github.get_header("Authorization"), "Bearer synthetic_token")
-                with self.assertRaises(sources.DataError):
-                    sources.fetch(sources.ALGOLIA, "/search")
-                hn = opener.return_value.open.call_args.args[0]
-                self.assertIsNone(hn.get_header("Authorization"))
+                for base, endpoint in ((sources.GITHUB, "/search/users"), (sources.ALGOLIA, "/search")):
+                    with self.assertRaisesRegex(sources.DataError, "^access_or_rate_limit$"):
+                        sources.fetch(base, endpoint)
+                    request = opener.return_value.open.call_args.args[0]
+                    self.assertIsNone(request.get_header("Authorization"))
+                    self.assertEqual(request.get_method(), "GET")
+                    self.assertEqual(opener.call_args.args[0].proxies, {})
+
+    def test_hosts_have_separate_endpoint_allowlists(self):
+        with patch.object(sources, "build_opener") as opener:
+            for base, endpoint in ((sources.GITHUB, "/search"), (sources.ALGOLIA, "/users/example")):
+                with self.assertRaisesRegex(sources.DataError, "^unexpected_endpoint$"):
+                    sources.fetch(base, endpoint)
+            opener.assert_not_called()
+
+    def test_source_cli_accepts_only_public_search_phrases(self):
+        for phrase in ("https://example.invalid", "language:Python", "candidate@example.invalid", "!!!"):
+            with self.subTest(phrase=phrase), patch.object(sources, "collect") as collect:
+                with self.assertRaises(SystemExit) as err, patch("sys.stderr", new=io.StringIO()):
+                    sources.main(["--source", "github", "--term", phrase])
+                self.assertEqual(err.exception.code, 2)
+                collect.assert_not_called()
+
+    def test_isolated_source_execution_with_unavailable_provider(self):
+        with tempfile.TemporaryDirectory() as work:
+            script = Path(work, "standalone.py")
+            script.write_bytes((ROOT / "scripts/sources.py").read_bytes())
+            harness = (
+                "import runpy, sys; from unittest.mock import patch; "
+                "from urllib.error import URLError; "
+                "sys.argv = [sys.argv[1], '--source', 'github', '--term', 'C++']; "
+                "patch('urllib.request.build_opener', side_effect=URLError('offline fixture')).start(); "
+                "runpy.run_path(sys.argv[0], run_name='__main__')"
+            )
+            result = subprocess.run([sys.executable, "-IB", "-c", harness, str(script)],
+                                    cwd=work, capture_output=True, text=True, check=True)
+            batch = json.loads(result.stdout)
+            self.assertEqual(batch["candidates"], [])
+            self.assertEqual(batch["coverage"]["github"]["status"], "unavailable")
+            self.assertEqual(list(Path(work).iterdir()), [script])
+
+    def test_sourcing_output_merges_offline_and_preserves_partial_coverage(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            source = root / "public.json"
+            source.write_text(json.dumps({
+                "schema_version": 1,
+                "candidates": [{"candidate_id": "github:example", "name": "Example",
+                                "source": "github", "profile_url": "https://github.com/example",
+                                "evidence": [{"excerpt": "Python", "url": "https://github.com/example"}]}],
+                "coverage": {"github": {"status": "partial", "records": 1, "requests": 3,
+                                        "issues": ["access_or_rate_limit"]}},
+            }))
+            with patch.object(sys, "argv", ["scout.py", "--job", str(ROOT / "examples/job.json"),
+                                           "--candidates", str(ROOT / "examples/candidates.json"),
+                                           "--sourced", str(source), "--out", str(root / "report")]):
+                with patch("sys.stdout", new=io.StringIO()):
+                    scout.main()
+            report = json.loads((root / "report/shortlist.json").read_text())
+            self.assertEqual(len(report["shortlist"]), 4)
+            self.assertEqual(report["coverage"]["github"]["issues"], ["access_or_rate_limit"])
+            self.assertTrue(any(row["candidate_id"] == "github:example" for row in report["shortlist"]))
 
     def test_offline_cli_and_no_overwrite(self):
         with tempfile.TemporaryDirectory() as work:
             output = Path(work, "report")
-            command = [sys.executable, "-B", str(ROOT / "scripts" / "scout.py"),
+            script = Path(work, "standalone.py")
+            script.write_bytes((ROOT / "scripts/scout.py").read_bytes())
+            command = [sys.executable, "-IB", str(script),
                        "--job", str(ROOT / "examples" / "job.json"),
                        "--candidates", str(ROOT / "examples" / "candidates.json"),
                        "--replies", str(ROOT / "examples" / "replies.json"), "--out", str(output)]

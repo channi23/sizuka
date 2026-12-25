@@ -3,13 +3,12 @@
 
 import argparse
 import csv
+import io
 import json
 import re
 import sys
 from pathlib import Path
 from urllib.parse import urlsplit
-
-from sources import collect
 
 MAX_INPUT_BYTES = 5_000_000
 MAX_CANDIDATES = 200
@@ -306,21 +305,21 @@ def shortlist(job, candidates, replies, draft_limit, coverage):
             "reply_weighted_order": [row["candidate_id"] for row in replied]}
 
 
-def read_json(path):
+def read_text(path):
     with path.open("rb") as stream:
         data = stream.read(MAX_INPUT_BYTES + 1)
     check(len(data) <= MAX_INPUT_BYTES, "Input exceeds 5 MB")
-    return json.loads(data.decode("utf-8-sig"))
+    return data.decode("utf-8-sig")
+
+
+def read_json(path):
+    return json.loads(read_text(path))
 
 
 def read_candidates(path):
     if path.suffix.lower() != ".csv":
         return read_json(path)
-    import io
-    with path.open("rb") as stream:
-        data = stream.read(MAX_INPUT_BYTES + 1)
-    check(len(data) <= MAX_INPUT_BYTES, "Input exceeds 5 MB")
-    with io.StringIO(data.decode("utf-8-sig"), newline="") as stream:
+    with io.StringIO(read_text(path), newline="") as stream:
         reader = csv.DictReader(stream)
         allowed = {"candidate_id", "name", "profile_url", "excerpt", "url", "locator", "relevant_years"}
         header = reader.fieldnames or []
@@ -366,19 +365,27 @@ def run(args):
     candidates = []
     coverage = {}
     if args.candidates:
-        candidates = array(read_candidates(args.candidates), "candidates", MAX_CANDIDATES)
-        # Validate supplied rows before making optional network requests.
-        candidates = merge_candidates(candidates)
+        candidates = merge_candidates(read_candidates(args.candidates))
         coverage["import"] = {"status": "ok", "records": len(candidates)}
+    if args.sourced:
+        batch = object_value(read_json(args.sourced), "sourcing output")
+        check(batch.get("schema_version") == 1, "Unsupported sourcing output version")
+        sources = object_value(batch.get("coverage"), "coverage")
+        check(sources and set(sources) <= SOURCES - {"supplied"}, "Invalid public sources")
+        public = merge_candidates(batch.get("candidates"))
+        check(all(row["source"] in sources for row in public), "Missing source coverage")
+        for source, summary in sources.items():
+            summary = object_value(summary, "source coverage")
+            records = sum(row["source"] == source for row in public)
+            status = summary.get("status")
+            check(status in ("ok", "partial", "unavailable"), "Invalid source status")
+            coverage[source] = {
+                "status": status, "records": records,
+                "requests": number(summary.get("requests"), "requests", 53),
+                "issues": texts(summary.get("issues"), "coverage issues", 60),
+            }
+        candidates.extend(public)
     replies = read_json(args.replies) if args.replies else []
-    check(args.candidates or args.source, "Provide --candidates or an explicit --source")
-    check(len(candidates) + len(set(args.source)) * args.source_limit <= MAX_CANDIDATES,
-          "Imported candidates and requested source limits exceed 200 candidates")
-    check(not args.out.exists(), "The export directory already exists")
-    for source in dict.fromkeys(args.source):
-        records, info = collect(source, job, args.source_limit)
-        coverage[source] = info
-        candidates.extend(records)
     report = shortlist(job, merge_candidates(candidates), replies, args.draft_limit, coverage)
     write_report(args.out, report)
     print(f"{len(report['shortlist'])} candidates. Wrote shortlist.json and shortlist.csv.")
@@ -411,11 +418,12 @@ def main(argv=None):
     parser.add_argument("--job", required=True, type=Path)
     parser.add_argument("--candidates", type=Path)
     parser.add_argument("--replies", type=Path)
-    parser.add_argument("--source", choices=["github", "hackernews"], action="append", default=[])
-    parser.add_argument("--source-limit", type=int, choices=range(1, 26), default=10, metavar="1..25")
+    parser.add_argument("--sourced", type=Path, help="JSON output from the public sourcing helper")
     parser.add_argument("--draft-limit", type=int, choices=range(21), default=5, metavar="0..20")
     parser.add_argument("--out", required=True, type=Path, help="new directory for private exports")
     args = parser.parse_args(argv)
+    if not (args.candidates or args.sourced):
+        parser.error("Provide --candidates or --sourced.")
     try:
         run(args)
     except json.JSONDecodeError as error:
