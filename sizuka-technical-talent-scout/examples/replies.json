@@ -1,0 +1,20 @@
+[
+  {
+    "job_id": "lantern-platform-01",
+    "candidate_id": "supplied:avery-example",
+    "thread_id": "demo-thread-avery",
+    "message_id": "demo-reply-avery-1",
+    "text": "I'd be open to an introductory call next week.",
+    "status": "interested",
+    "quote": "I'd be open to an introductory call next week."
+  },
+  {
+    "job_id": "lantern-platform-01",
+    "candidate_id": "supplied:quinn-example",
+    "thread_id": "demo-thread-quinn",
+    "message_id": "demo-reply-quinn-1",
+    "text": "Please remove me from this outreach list.",
+    "status": "opt_out",
+    "quote": "Please remove me from this outreach list."
+  }
+]

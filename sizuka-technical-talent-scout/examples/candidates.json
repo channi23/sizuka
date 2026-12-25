@@ -1,0 +1,27 @@
+[
+  {
+    "candidate_id": "supplied:avery-example",
+    "name": "Avery Example",
+    "source": "supplied",
+    "evidence": [
+      {"excerpt": "Built a Python and PostgreSQL service for queue recovery. 4 years of platform engineering experience.", "locator": "Synthetic intake, row 1", "relevant_years": 4},
+      {"excerpt": "Added load testing and Terraform configuration.", "locator": "Synthetic project notes, page 2"}
+    ]
+  },
+  {
+    "candidate_id": "supplied:robin-example",
+    "name": "Robin Example",
+    "source": "supplied",
+    "evidence": [
+      {"excerpt": "Developed Python tools for load testing in a simulated production environment.", "locator": "Synthetic intake, row 2"}
+    ]
+  },
+  {
+    "candidate_id": "supplied:quinn-example",
+    "name": "Quinn Example",
+    "source": "supplied",
+    "evidence": [
+      {"excerpt": "Maintained PostgreSQL migrations for a local prototype.", "locator": "Synthetic intake, row 3"}
+    ]
+  }
+]

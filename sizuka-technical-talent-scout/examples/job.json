@@ -1,0 +1,9 @@
+{
+  "job_id": "lantern-platform-01",
+  "role_title": "Platform Engineer",
+  "company_name": "Lantern Example Labs",
+  "required_skills": ["Python", "PostgreSQL"],
+  "nice_to_have_skills": ["Terraform"],
+  "role_signals": ["queue recovery", "load testing"],
+  "min_experience_years": 3
+}
